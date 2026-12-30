@@ -1,0 +1,533 @@
+"""Combine kernel correctness tests.
+
+Run with:
+    torchrun --nproc_per_node=8 -m pytest -s tests/test_combine.py
+"""
+
+import pytest
+import torch
+
+from tests.kernel_test_utils import (
+    KernelCase,
+    assert_close_all_ranks,
+    assert_tensor_equal_all_ranks,
+    assert_ulp_all_ranks,
+    case_params,
+    gather_tensor,
+    init_case,
+    make_topk,
+)
+
+
+COMBINE_CASES = [
+    KernelCase("balanced", S=256, K=8, epn=16, H=128, num_sms=32),
+    KernelCase("k1_direct_gather", S=32, K=1, epn=4, H=128, num_sms=8),
+    KernelCase(
+        "all_remote",
+        S=64,
+        K=4,
+        epn=8,
+        H=128,
+        num_sms=8,
+        routing="all_remote",
+        min_R=2,
+    ),
+    KernelCase(
+        "duplicate_topk",
+        S=32,
+        K=4,
+        epn=4,
+        H=128,
+        num_sms=8,
+        routing="duplicate_topk",
+        min_R=2,
+    ),
+    KernelCase(
+        "duplicate_topk_cross_stage",
+        S=64,
+        K=3,
+        epn=4,
+        H=128,
+        num_sms=8,
+        routing="duplicate_topk",
+        min_R=2,
+    ),
+]
+
+GLOBAL_REF_CASES = [
+    KernelCase("global_balanced", S=64, K=4, epn=8, H=128, num_sms=8),
+    KernelCase(
+        "global_all_remote",
+        S=64,
+        K=4,
+        epn=8,
+        H=128,
+        num_sms=8,
+        routing="all_remote",
+        min_R=2,
+    ),
+]
+
+LARGE_COMBINE_CASES = [
+    KernelCase(
+        "large_hidden_stride_identity",
+        S=8192,
+        K=16,
+        epn=14,
+        H=7168,
+        num_sms=32,
+    )
+]
+
+
+def _random_inputs(case, rank, R, seed=0):
+    dev = "cuda"
+    gen = torch.Generator(device=dev).manual_seed(seed + rank)
+    hidden = torch.randn(case.S, case.H, dtype=torch.bfloat16, device=dev, generator=gen)
+    weights = torch.rand(case.S, case.K, dtype=torch.float32, device=dev, generator=gen)
+    topk, tpe = make_topk(case, rank, R)
+    return hidden, weights, topk, tpe
+
+
+def _dispatch_inputs(ctx, case, rank, R, seed=0):
+    from moonep.api import (
+        allocate_planning_outputs,
+        launch_dispatch,
+        launch_dispatch_epilogue,
+        launch_inter_rank_sync,
+        launch_planning,
+    )
+
+    hidden, weights, topk, tpe = _random_inputs(case, rank, R, seed)
+    plan, cu_seqlens = allocate_planning_outputs(ctx)
+    launch_planning(ctx, topk.reshape(-1).contiguous(), tpe, cu_seqlens, plan)
+    dst = plan.dst
+    experts_to_copy = plan.experts_to_copy
+    expert_ids = _expert_ids_from_experts_to_copy(
+        ctx, rank, cu_seqlens, experts_to_copy[rank]
+    )
+    launch_dispatch(ctx, hidden, weights, plan, build_dedup_map=True)
+    launch_dispatch_epilogue(ctx, plan)
+    # The PPU dispatch is rank-asynchronous. Wait before snapshotting the
+    # mapped shard used as the simulated expert output.
+    launch_inter_rank_sync(ctx)
+    hidden_user = torch.empty_like(ctx["hidden_buf_local"])
+    hidden_user.copy_(ctx["hidden_buf_local"])
+    weights_user = torch.empty(
+        (int(ctx["NvS"]),), dtype=torch.float32, device=hidden_user.device
+    )
+    weights_user.copy_(ctx["weights_buf_local"].view(torch.float32))
+    return hidden, weights, dst, cu_seqlens, expert_ids, plan, hidden_user, weights_user
+
+
+def _combine_full(ctx, case, plan, hidden_user, weights_user=None):
+    from moonep.api import (
+        launch_combine,
+        launch_combine_prologue,
+        launch_inter_rank_sync,
+    )
+
+    output = torch.empty(
+        case.S, case.H, dtype=torch.bfloat16, device=hidden_user.device
+    )
+    # zero_copy=False boundary: stage the combine inputs into the mapped shard,
+    # then accumulate duplicate rows into their primary in place.
+    ctx["hidden_buf_local"].copy_(hidden_user)
+    if weights_user is not None:
+        ctx["weights_buf_local"].copy_(weights_user.view(torch.int32))
+    launch_inter_rank_sync(ctx)
+    launch_combine_prologue(ctx, plan)
+    launch_inter_rank_sync(ctx)
+    if weights_user is None:
+        launch_combine(ctx, output, plan.dst)
+        return output, None
+
+    output_sk = torch.empty(
+        case.S, case.K, dtype=torch.float32, device=hidden_user.device
+    )
+    launch_combine(ctx, output, plan.dst, output_sk=output_sk)
+    return output, output_sk
+
+
+def _expert_ids_from_experts_to_copy(
+    ctx, rank, cu_seqlens, experts_to_copy_row
+):
+    E = int(ctx["E"])
+    R = int(ctx["R"])
+    epn = E // R
+    expert_ids = torch.full((2 * epn,), -1, dtype=torch.int32, device=cu_seqlens.device)
+    prev = 0
+    for group_id in range(2 * epn):
+        cur = int(cu_seqlens[group_id].item())
+        if cur > prev:
+            if group_id < epn:
+                expert_ids[group_id] = rank * epn + group_id
+            else:
+                expert_ids[group_id] = experts_to_copy_row[group_id - epn]
+        prev = cur
+    return expert_ids
+
+
+def _uniform_scale(buf, cu_seqlens, expert_ids):
+    total = int(cu_seqlens[-1].item())
+    buf[:total].mul_(3.0)
+
+
+def _per_expert_scale(buf, cu_seqlens, expert_ids):
+    prev = 0
+    for group_id in range(cu_seqlens.numel()):
+        cur = int(cu_seqlens[group_id].item())
+        if cur > prev:
+            expert_id = int(expert_ids[group_id].item())
+            if expert_id >= 0:
+                buf[prev:cur].mul_(float(expert_id + 1))
+        prev = cur
+
+
+def _combine_global_reference(ctx, case, rank, R, hidden, dst, cu_seqlens,
+                              experts_to_copy, expert_fn):
+    nvs_stride = int(ctx["NvS"])
+    NvS_padded = int(ctx["NvS_padded"])
+    all_hidden = gather_tensor(hidden.contiguous(), R)
+    all_dst = gather_tensor(dst.reshape(case.S, case.K).contiguous(), R)
+    all_cu = gather_tensor(cu_seqlens.contiguous(), R)
+
+    global_buf = torch.zeros(R, NvS_padded, case.H, dtype=torch.bfloat16,
+                             device="cuda")
+    for src_r in range(R):
+        for s in range(case.S):
+            for k in range(case.K):
+                dst_val = int(all_dst[src_r, s, k].item())
+                raw_dst = -dst_val - 1 if dst_val < 0 else dst_val
+                dest_rank = raw_dst // nvs_stride
+                local_off = raw_dst % nvs_stride
+                global_buf[dest_rank, local_off] = all_hidden[src_r, s]
+
+    for dest_r in range(R):
+        expert_ids = _expert_ids_from_experts_to_copy(
+            ctx, dest_r, all_cu[dest_r], experts_to_copy[dest_r]
+        )
+        expert_fn(global_buf[dest_r], all_cu[dest_r], expert_ids)
+
+    ref = torch.zeros(case.S, case.H, dtype=torch.float32, device="cuda")
+    local_dst = all_dst[rank]
+    for s in range(case.S):
+        for k in range(case.K):
+            dst_val = int(local_dst[s, k].item())
+            raw_dst = -dst_val - 1 if dst_val < 0 else dst_val
+            dest_rank = raw_dst // nvs_stride
+            local_off = raw_dst % nvs_stride
+            ref[s] += global_buf[dest_rank, local_off].float()
+    return ref.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("case", case_params(COMBINE_CASES))
+def test_combine_identity_round_trip(dist_env, case):
+    rank, R = dist_env
+    ctx = init_case(case, R)
+    hidden, _weights, _dst, _cu, _expert_ids, plan, hidden_user, _weights_user = _dispatch_inputs(
+        ctx, case, rank, R
+    )
+
+    output, _ = _combine_full(ctx, case, plan, hidden_user)
+    ref = (hidden.float() * case.K).to(torch.bfloat16)
+    assert_close_all_ranks(f"{case.name} identity combine", output, ref, rank, R)
+
+
+@pytest.mark.parametrize("case", case_params(GLOBAL_REF_CASES))
+@pytest.mark.parametrize(
+    "expert_name,expert_fn,use_ulp",
+    [
+        ("uniform_scale", _uniform_scale, False),
+        ("per_expert_scale", _per_expert_scale, True),
+    ],
+)
+def test_combine_matches_global_reference(dist_env, case, expert_name, expert_fn, use_ulp):
+    rank, R = dist_env
+    ctx = init_case(case, R)
+    hidden, _weights, dst, cu_seqlens, expert_ids, plan, hidden_user, _weights_user = _dispatch_inputs(
+        ctx, case, rank, R
+    )
+
+    expert_fn(hidden_user, cu_seqlens, expert_ids)
+    torch.cuda.synchronize()
+    ref = _combine_global_reference(
+        ctx, case, rank, R, hidden, dst, cu_seqlens, plan.experts_to_copy, expert_fn
+    )
+
+    output, _ = _combine_full(ctx, case, plan, hidden_user)
+    if use_ulp:
+        assert_ulp_all_ranks(
+            f"{case.name} {expert_name} combine", output, ref, rank, R, max_ulps=1
+        )
+    else:
+        assert_close_all_ranks(f"{case.name} {expert_name} combine", output, ref, rank, R)
+
+
+def test_combine_output_sk_gathers_route_weights(dist_env):
+    rank, R = dist_env
+    case = KernelCase("output_sk", S=128, K=4, epn=8, H=128, num_sms=8)
+    ctx = init_case(case, R)
+    hidden, weights, _dst, _cu, _expert_ids, plan, hidden_user, _weights_user = _dispatch_inputs(
+        ctx, case, rank, R, seed=100
+    )
+
+    out_ref, _ = _combine_full(ctx, case, plan, hidden_user)
+
+    # Re-dispatch because combine reads the mutable dispatch buffer.
+    _hidden, _weights, _dst, _cu, _expert_ids, plan, hidden_user, weights_user = _dispatch_inputs(
+        ctx, case, rank, R, seed=100
+    )
+    out, out_weights = _combine_full(ctx, case, plan, hidden_user, weights_user)
+
+    assert_tensor_equal_all_ranks("output_sk hidden", out, out_ref, rank, R)
+    assert_tensor_equal_all_ranks("output_sk weights", out_weights, weights, rank, R)
+    assert_tensor_equal_all_ranks("output_sk hidden input", _hidden, hidden, rank, R)
+    assert_tensor_equal_all_ranks("output_sk weight input", _weights, weights, rank, R)
+
+
+@pytest.mark.parametrize(
+    "H,shift,S,num_sms",
+    [
+        pytest.param(1280, 0, 37, 1, id="four-bulk-chunks-plus-one"),
+        pytest.param(192, 0, 37, 1, id="three-128b-stripes"),
+        pytest.param(128, 1, 37, 1, id="misaligned-contiguous-slice"),
+        pytest.param(3, 0, 37, 1, id="odd-bf16-row"),
+        # 6145 * 32 routes fill the 8- and 4-wide gathers on 8 * 4 * 512
+        # threads, leaving 32 scalar weights including a folded NaN payload.
+        pytest.param(3, 0, 6145, 8, id="weight-gather-8-4-and-tail"),
+    ],
+)
+def test_combine_lane31_and_row_tails(dist_env, H, shift, S, num_sms):
+    """Exercise the gather independently of planning and dispatch specializations."""
+    from moonep.api import allocate_planning_outputs, launch_combine, launch_combine_prologue
+
+    rank, R = dist_env
+    peer = (rank + 1) % R
+    K = 32
+    case = KernelCase("combine_tail", S=S, K=K, epn=32, H=H, num_sms=num_sms, token_padding=1)
+    ctx = dict(init_case(case, R))
+    plan, _ = allocate_planning_outputs(ctx)
+    device = plan.dst.device
+    nvs = ctx["NvS"]
+    # A shifted view keeps the actual rank stride. Its last element fits in
+    # the VMM padding even on the last rank.
+    if shift:
+        stride = ctx["NvS_padded"] * H
+        assert nvs * H + shift <= stride
+        ctx["hidden_buf"] = ctx["hidden_buf"].view(-1)[shift:]
+        ctx["hidden_buf_local"] = ctx["hidden_buf"].narrow(0, rank * stride, nvs * H).view(nvs, H)
+
+    # Lanes 0..30 fold to one primary on the next rank. Lane 31 remains a
+    # separate local primary, exercising the sign bit of the active mask.
+    slots = torch.arange(S * K, dtype=torch.int32, device=device).view(S, K)
+    routed = slots + peer * nvs
+    routed[:, 1:-1] = ~routed[:, 1:-1]
+    routed[:, -1] = slots[:, -1] + rank * nvs
+    plan.dst.copy_(routed.flatten())
+    plan.dup_counts[0] = S
+    plan.dup_counts[1] = S * (K - 2)
+    plan.dup_groups[:S, 0] = slots[:, 0]
+    plan.dup_groups[:S, 1] = torch.arange(S, device=device) * (K - 2)
+    plan.dup_groups[:S, 2] = K - 2
+    plan.dup_loffs[:S * (K - 2)] = slots[:, 1:-1].flatten()
+
+    def shard(owner):
+        gen = torch.Generator().manual_seed(900 + owner)
+        rows = torch.randn(S, K, H, generator=gen).bfloat16()
+        # FP32 order matters for the first three terms. The intermediate
+        # BF16 rounding of 257 to 256 must happen before adding lane 31.
+        rows[:, :, 0] = 0
+        rows[:, :5, 0] = torch.tensor([2**24, 1, -(2**24), 256, 1])
+        rows[:, -1, 0] = -256
+        bits = torch.arange(S * K, dtype=torch.int32).view(S, K) + owner * S * K
+        bits[:, 1] = 0x7FC00001 + owner  # Preserve NaN payloads on negative dst entries.
+        return rows, bits
+
+    local, local_bits = shard(rank)
+    other, expected_bits = shard(peer)
+    ctx["hidden_buf_local"][:S * K].copy_(local.view(-1, H))
+    ctx["weights_buf_local"][:S * K].copy_(local_bits.flatten())
+    storage = torch.full((S * H + 2,), -33, dtype=torch.bfloat16, device=device)
+    output = storage[shift:shift + S * H].view(S, H)
+    weights = torch.empty((S, K), dtype=torch.float32, device=device)
+    launch_combine_prologue(ctx, plan)
+    launch_combine(ctx, output, plan.dst, weights)
+
+    primary = other[:, 0].float()
+    for k in range(1, K - 1):
+        primary.add_(other[:, k].float())
+    expected = (primary.bfloat16().float() + local[:, -1].float()).bfloat16()
+    expected_bits[:, -1] = local_bits[:, -1]
+    assert_tensor_equal_all_ranks("combine tail", output, expected, rank, R)
+    assert_tensor_equal_all_ranks("route bits", weights.view(torch.int32), expected_bits, rank, R)
+    guard = torch.cat((storage[:shift], storage[shift + S * H:]))
+    assert_tensor_equal_all_ranks("combine guards", guard, torch.full_like(guard, -33), rank, R)
+
+
+def test_combine_grouped_primary_order(multi_rank_env):
+    """Check the aligned gather on already folded rows, including caller-supplied dst."""
+    from moonep.api import launch_combine
+
+    rank, R = multi_rank_env
+    p = (rank + 1) % R
+    q = (rank + 2) % R if R >= 3 else p
+    r = (rank + 3) % R if R >= 4 else p
+    # Each dict maps primary lanes to owners. Other lanes have independent
+    # weights but their hidden rows have already been folded into lane zero.
+    routes = [
+        {0: p, 15: rank, 31: q},
+        {0: p, 15: q, 31: rank},
+        {0: rank, 15: p, 31: q},
+        {0: p, 15: q, 31: r},
+        {0: p, 15: q, 23: rank, 31: r},
+        {0: rank, 15: p, 31: rank},  # Two explicit local primaries.
+        {0: p, 3: q, 7: r, 15: p},
+        {0: p, 3: q, 7: r, 11: p, 15: rank, 19: q, 23: r, 27: p, 31: q},
+        {0: p, 31: rank},
+        {0: p},
+        {0: rank},
+    ]
+    # Cover three consecutive 512-column windows.
+    S, K, H = len(routes), 32, 1536
+    ctx = init_case(KernelCase("grouped", S, K, 32, H, 8, token_padding=1), R)
+    nvs = ctx["NvS"]
+    slots = torch.arange(S * K, dtype=torch.int32).view(S, K)
+    bits = slots.clone()
+    bits[:, 1] = 0x7FC00001  # Negative dst with an owner-specific NaN payload.
+    ctx["weights_buf_local"].copy_((bits + rank * nvs).flatten())
+    rows = torch.randn(S, K, H, generator=torch.Generator().manual_seed(197)).bfloat16()
+    rows[:, :, ::256] = rank + 1  # Check the owner of every 512-byte load.
+    # The three-term rows yield 0 and 1 in FP32 top-k order. Moving the local
+    # term to the front or back can lose the unit term or expose it.
+    large = 2**24
+    rows[:, [0, 15, 31], 1:3] = torch.tensor(
+        [[large, large], [1, -large], [-large, 1]], dtype=torch.bfloat16
+    )
+    ctx["hidden_buf_local"].copy_(rows.view(nvs, H))
+
+    owners = torch.empty_like(slots)
+    live = torch.zeros_like(slots, dtype=torch.bool)
+    expected = torch.zeros(S, H, dtype=torch.float32)
+    for s, primary in enumerate(routes):
+        owners[s].fill_(primary[0])
+        for k, owner in sorted(primary.items()):
+            owners[s, k] = owner
+            live[s, k] = True
+            rows[s, k, ::256] = owner + 1
+            expected[s].add_(rows[s, k].float())
+    raw = owners * nvs + slots
+    dst = torch.where(live, raw, ~raw).flatten().cuda()
+    output = torch.empty((S, H), dtype=torch.bfloat16, device="cuda")
+    weights = torch.empty((S, K), dtype=torch.float32, device="cuda")
+    launch_combine(ctx, output, dst, weights)
+    assert_tensor_equal_all_ranks("grouped sum", output, expected.bfloat16(), rank, R)
+    assert_tensor_equal_all_ranks(
+        "grouped weight bits", weights.view(torch.int32), bits + owners * nvs, rank, R
+    )
+
+
+def test_buffer_combine_stages_external_buffers_and_gathers_weights(dist_env):
+    from moonep.api import launch_inter_rank_sync
+
+    rank, R = dist_env
+    case = KernelCase("public_staging", S=128, K=4, epn=8, H=128, num_sms=8)
+    ctx = init_case(case, R)
+    buffer = ctx["_buffer"]
+    _hidden, weights, _dst, _cu, _expert_ids, plan, hidden_user, weights_user = _dispatch_inputs(
+        ctx, case, rank, R, seed=200
+    )
+
+    ref_out, ref_weights = _combine_full(ctx, case, plan, hidden_user, weights_user)
+
+    staged_hidden = hidden_user.clone()
+    staged_weights = weights_user.clone()
+    launch_inter_rank_sync(ctx)
+    ctx["hidden_buf_local"].zero_()
+    ctx["weights_buf_local"].zero_()
+
+    out, out_weights, _ = buffer.combine(
+        plan=plan,
+        hidden_nvsh=staged_hidden,
+        route_weights_nvs=staged_weights,
+    )
+
+    assert_tensor_equal_all_ranks("public staging hidden", out, ref_out, rank, R)
+    assert_tensor_equal_all_ranks("public staging weights", out_weights, weights, rank, R)
+    assert_tensor_equal_all_ranks("public staging ref weights", ref_weights, weights, rank, R)
+
+
+def test_buffer_combine_async_gathers_weights(dist_env):
+    rank, R = dist_env
+    case = KernelCase("async_weights", S=128, K=4, epn=8, H=128, num_sms=8)
+    ctx = init_case(case, R)
+    buffer = ctx["_buffer"]
+    _hidden, weights, _dst, _cu, _expert_ids, plan, hidden_user, weights_user = _dispatch_inputs(
+        ctx, case, rank, R, seed=300
+    )
+
+    ref_out, ref_weights, _ = buffer.combine(
+        plan=plan,
+        hidden_nvsh=hidden_user,
+        route_weights_nvs=weights_user,
+    )
+
+    _hidden, _weights, _dst, _cu, _expert_ids, plan, hidden_user, weights_user = _dispatch_inputs(
+        ctx, case, rank, R, seed=300
+    )
+    out, out_weights, handle = buffer.combine(
+        plan=plan,
+        hidden_nvsh=hidden_user,
+        route_weights_nvs=weights_user,
+        async_finish=True,
+    )
+    handle.wait()
+    torch.cuda.synchronize()
+
+    assert_tensor_equal_all_ranks("async combine hidden", out, ref_out, rank, R)
+    assert_tensor_equal_all_ranks("async combine weights", out_weights, weights, rank, R)
+
+
+@pytest.mark.parametrize("case", case_params(LARGE_COMBINE_CASES))
+def test_combine_large_hidden_stride_identity(dist_env, case):
+    rank, R = dist_env
+    ctx = init_case(case, R)
+    hidden, _weights, _dst, _cu, _expert_ids, plan, hidden_user, _weights_user = _dispatch_inputs(
+        ctx, case, rank, R
+    )
+
+    output, _ = _combine_full(ctx, case, plan, hidden_user)
+    ref = (hidden.float() * case.K).to(torch.bfloat16)
+    assert_close_all_ranks(f"{case.name} combine", output, ref, rank, R)
+
+
+def test_combine_rejects_bad_inputs(dist_env):
+    from moonep.api import launch_combine
+
+    rank, R = dist_env
+    case = KernelCase("bad_inputs", S=4, K=2, epn=2, H=128, num_sms=1)
+    ctx = init_case(case, R)
+    buffer = ctx["_buffer"]
+    _hidden, _weights, dst, _cu, _expert_ids, plan, hidden_user, _weights_user = _dispatch_inputs(
+        ctx, case, rank, R
+    )
+    output = torch.empty(case.S, case.H, dtype=torch.bfloat16, device="cuda")
+
+    with pytest.raises(TypeError, match="hidden_sh"):
+        buffer.combine(hidden_sh=output, plan=plan, hidden_nvsh=hidden_user)
+    with pytest.raises(AssertionError, match="plan is required"):
+        buffer.combine(hidden_nvsh=hidden_user)
+    with pytest.raises(AssertionError):
+        buffer.combine(plan=plan)
+    with pytest.raises(AssertionError):
+        buffer.combine(
+            plan=plan,
+            hidden_nvsh=hidden_user,
+            route_weights_nvs=torch.empty(
+                case.S, case.K, dtype=torch.float32, device="cuda"
+            ),
+        )
+    with pytest.raises(AssertionError, match="output_sk"):
+        bad_output_sk = torch.empty(case.S, case.K, dtype=torch.bfloat16,
+                                    device="cuda")
+        launch_combine(ctx, output, dst, output_sk=bad_output_sk)
